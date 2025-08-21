@@ -8,6 +8,10 @@
         'idf_component_tools.*',
         'scapy.*',
         'pytest_embedded.*',
+        'pytest_embedded_idf.*',
+        'psutil',
+        'netmiko',
+        'paramiko',
     ]
     ignore_missing_imports = true
 

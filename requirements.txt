@@ -1,3 +1,0 @@
-paramiko>=3.5.0
-pytest>=7.0.0
-pytest-embedded>=1.16.0

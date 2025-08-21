@@ -1,5 +1,7 @@
 description: Managed Switch Example
 dependencies:
   espressif/ksz8863:
-    version: '~0.2.0'
+    version: '*'
     override_path: '../../../'
+  ksz8863_cmd:
+    path: ../../common_components/ksz8863_cmd

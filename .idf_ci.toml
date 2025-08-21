@@ -27,7 +27,7 @@ job_template_jinja = """
   before_script:
     - CONSTRAINT_FILE="$(ls -1 ${IDF_TOOLS_PATH}/espidf.constraints.v*.txt 2>/dev/null | tail -1)"
     - test -f $CONSTRAINT_FILE
-    - pip install -U 'idf-ci>=1.2.2,<2' -c ${CONSTRAINT_FILE}
+    - pip install -U idf-ci -c ${CONSTRAINT_FILE}
     - pip install -r .ci/requirements.txt
   script:
     - python tools/overwrite_component_path.py . .
@@ -37,3 +37,9 @@ job_template_jinja = """
 
 """
 runs_per_job = 20
+
+[gitlab.test_pipeline]
+# L2 capture helpers in ksz8863 tests need tcpdump on the runner (not in target-test image).
+job_before_script_extra = [
+    "apt-get update && apt-get install -y --no-install-recommends tcpdump",
+]
