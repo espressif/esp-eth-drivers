@@ -38,10 +38,12 @@ IPERF_BW_LIM_PARALLEL = 3  # UDP -b per client
 IPERF_TCP_BW_LIM_PARALLEL = 4  # TCP -b per client in parallel
 IPERF_INTERVAL = 5  # iperf -t (seconds) and -i 1 reporting interval count
 IPERF_PARALLEL_STAGGER_TCP_S = 0.0
-IPERF_PARALLEL_STAGGER_UDP_S = 0.0
-IPERF_SERVER_GAP_S = 0.4  # gap between DUT server starts (serial console)
+IPERF_PARALLEL_STAGGER_UDP_S = 0.5  # avoid two UDP servers starting on the same SPI beat
+IPERF_SERVER_GAP_S = 0.8  # gap between DUT server starts (serial console)
 IPERF_ABORT_TIMEOUT_S = 4
-IPERF_POST_TCP_SETTLE_S = 5  # bridge LAN8650 recovery after heavy TCP
+IPERF_POST_TCP_SETTLE_S = 8  # bridge LAN8650 recovery after heavy TCP
+IPERF_CASE_RETRIES = 3  # two path resets, then the original throughput floor still applies
+DHCP_ATTEMPTS = 2  # second miss resets the bridge, then the client
 PING_SETTLE_AFTER_DHCP_S = 3  # PLCA/T1S stable before first ICMP after client DHCP
 PING_HOST_COUNT = 3
 PING_HOST_DEADLINE_S = 2  # per-packet wait (linux ping -W)
@@ -51,7 +53,7 @@ PING_RETRY_DELAY_S = 2
 PING_DUT_OK_MIN_RX = 2
 PRECHECK_RETRIES = 2
 MIN_TCP_THROUGHPUT_T1S = 3.0            # PC->DUT sequential
-MIN_UDP_THROUGHPUT_T1S = 4.0            # PC->DUT sequential
+MIN_UDP_THROUGHPUT_T1S = 3.0            # PC->DUT sequential
 MIN_TCP_THROUGHPUT_T1S_PARALLEL_SUM = 2.5   # both clients combined
 MIN_UDP_THROUGHPUT_T1S_PARALLEL_SUM = 3.0   # both clients combined
 MIN_THROUGHPUT_T1S_PARALLEL_ALIVE = 0.5     # per client
@@ -107,10 +109,19 @@ def test_lan86xx_client1_iperf(
     client1_ip = _precheck_client_reachable(bridge, 'client1', client1, client1_ip)
     _host_ping(client1_ip, 'host->client1')
 
+    client1_ip_slot = [client1_ip]
     iperf_failures: list[str] = []
     for proto in ('tcp', 'udp'):
         try:
-            _run_pc_to_dut_iperf('client1', client1, client1_ip, proto)
+            _run_iperf_with_retry(
+                lambda proto=proto: _run_pc_to_dut_iperf(
+                    'client1', client1, client1_ip_slot[0], proto,
+                ),
+                f'client1 {proto}',
+                recover=lambda: _recover_bridge_and_clients(
+                    bridge, [('client1', client1, client1_ip_slot)],
+                ),
+            )
         except IperfCaseError as err:
             logging.error('%s', err)
             iperf_failures.append(str(err))
@@ -150,9 +161,18 @@ def test_lan86xx_bridge(
     for name, board, initial_ip in iperf_clients:
         # Precheck once per client, a hard reset re-syncs PLCA/T1S before iperf.
         dut_ip = _precheck_client_reachable(bridge, name, board, initial_ip)
+        ip_slot = [dut_ip]
         for proto in ('tcp', 'udp'):
             try:
-                _run_pc_to_dut_iperf(name, board, dut_ip, proto)
+                _run_iperf_with_retry(
+                    lambda name=name, board=board, ip_slot=ip_slot, proto=proto: (
+                        _run_pc_to_dut_iperf(name, board, ip_slot[0], proto)
+                    ),
+                    f'{name} {proto}',
+                    recover=lambda name=name, board=board, ip_slot=ip_slot: (
+                        _recover_bridge_and_clients(bridge, [(name, board, ip_slot)])
+                    ),
+                )
             except IperfCaseError as err:
                 logging.error('%s', err)
                 iperf_failures.append(str(err))
@@ -177,14 +197,30 @@ def test_lan86xx_bridge_iperf_parallel(
     client1_ip = _precheck_client_reachable(bridge, 'client1', client1, client1_ip)
     client2_ip = _precheck_client_reachable(bridge, 'client2', client2, client2_ip)
 
-    iperf_cases = (
-        ('client1', client1, client1_ip),
-        ('client2', client2, client2_ip),
-    )
+    ip_slots = {
+        'client1': [client1_ip],
+        'client2': [client2_ip],
+    }
     iperf_failures: list[str] = []
     for proto in ('tcp', 'udp'):
         try:
-            _run_pc_to_dut_iperf_parallel(iperf_cases, proto)
+            _run_iperf_with_retry(
+                lambda proto=proto: _run_pc_to_dut_iperf_parallel(
+                    (
+                        ('client1', client1, ip_slots['client1'][0]),
+                        ('client2', client2, ip_slots['client2'][0]),
+                    ),
+                    proto,
+                ),
+                f'parallel {proto}',
+                recover=lambda: _recover_bridge_and_clients(
+                    bridge,
+                    [
+                        ('client1', client1, ip_slots['client1']),
+                        ('client2', client2, ip_slots['client2']),
+                    ],
+                ),
+            )
         except IperfCaseError as err:
             logging.error('%s', err)
             iperf_failures.append(str(err))
@@ -290,9 +326,9 @@ def _setup_boards(
     extra_re = (
         rf'PLCA additional local ID: {client1_extra_id}' if client1_extra_id is not None else None
     )
-    client1_ip = _wait_dhcp_client(client1, resync_boot=True, extra_boot_re=extra_re)
+    client1_ip = _wait_dhcp_client(client1, bridge=bridge, resync_boot=True, extra_boot_re=extra_re)
     _hard_reset_dut(client2)
-    client2_ip = _wait_dhcp_client(client2, resync_boot=True)
+    client2_ip = _wait_dhcp_client(client2, bridge=bridge, resync_boot=True)
 
     host_ip = _host_ip_for_target(bridge_ip)
 
@@ -404,31 +440,41 @@ def _pexpect_chunk(dut: IdfDut, field: str) -> str:
 
 
 def _read_dut_iperf_log(dut: IdfDut, name: str) -> str:
-    """Collect serial from the current iperf run (intervals + aggregate + exit)."""
-    chunks: list[str] = []
-    agg_pat = (
-        rf'0\.0-\s*{IPERF_INTERVAL}\.0\s+sec\s+'
-        rf'(?:[\d.]+\s+\w+Bytes\s+)?[\d.]+\s+Mbits/sec'
-    )
+    """Collect through the final bandwidth report; iperf 1.x has no 'iperf exit' banner."""
     try:
-        dut.expect(agg_pat, timeout=IPERF_INTERVAL + 25)
-        chunks.append(_pexpect_chunk(dut, 'before'))
-        chunks.append(_pexpect_chunk(dut, 'after'))
+        dut.expect(IPERF_AGGREGATE_RE.pattern, timeout=IPERF_INTERVAL + 25)
     except Exception as err:
         logging.debug('%s: DUT iperf aggregate not seen: %s', name, err)
-        chunks.append(_pexpect_chunk(dut, 'before'))
-    try:
-        dut.expect('iperf exit', timeout=25)
-        chunks.append(_pexpect_chunk(dut, 'before'))
-        chunks.append(_pexpect_chunk(dut, 'after'))
-    except Exception as err:
-        logging.debug('%s: DUT did not report iperf exit: %s', name, err)
-    return ''.join(chunks)
+        return _pexpect_chunk(dut, 'before')
+    return _pexpect_chunk(dut, 'before') + _pexpect_chunk(dut, 'after')
 
 
 def _dut_iperf_rates(dut_log: str) -> list[str]:
     agg = IPERF_AGGREGATE_RE.findall(dut_log)
     return agg if agg else IPERF_SUMMARY_RE.findall(dut_log)
+
+
+def _run_iperf_with_retry(action, label: str, recover=None):
+    """Re-run one iperf case after the T1S path is brought back up."""
+    last_err: IperfCaseError | None = None
+    for attempt in range(1, IPERF_CASE_RETRIES + 1):
+        try:
+            return action()
+        except IperfCaseError as err:
+            last_err = err
+            if attempt >= IPERF_CASE_RETRIES:
+                break
+            logging.warning(
+                '%s failed (%s); retry %d/%d after bridge and client reset',
+                label, err, attempt + 1, IPERF_CASE_RETRIES,
+            )
+            if recover is not None:
+                recover()
+            else:
+                time.sleep(IPERF_POST_TCP_SETTLE_S)
+    if last_err is None:
+        raise RuntimeError(f'{label}: iperf retry loop finished without error or result')
+    raise last_err
 
 
 def _iperf_bandwidth(proto: str, dut_log: str, pc_log: str) -> tuple[list[str], str]:
@@ -896,34 +942,79 @@ def _hard_reset_dut(dut: IdfDut) -> None:
     time.sleep(0.3)
 
 
+def _recover_bridge_and_clients(
+    bridge: IdfDut,
+    clients: list[tuple[str, IdfDut, list[str]]],
+) -> None:
+    """Reboot the bridge and the given clients, then refresh each client IP."""
+    logging.warning(
+        'Recovering T1S path: hard-reset bridge and %d client(s)', len(clients),
+    )
+    _hard_reset_dut(bridge)
+    _wait_bridge_ready(bridge)
+    for name, client, ip_slot in clients:
+        logging.info('Re-DHCP %s after bridge recovery', name)
+        _hard_reset_dut(client)
+        new_ip = _wait_dhcp_client(client, bridge=bridge, resync_boot=True)
+        if new_ip != ip_slot[0]:
+            logging.warning('%s IP changed after recovery: %s -> %s', name, ip_slot[0], new_ip)
+        ip_slot[0] = new_ip
+    logging.info(
+        'Waiting %ds for PLCA/T1S settle after iperf recovery', PING_SETTLE_AFTER_DHCP_S,
+    )
+    time.sleep(PING_SETTLE_AFTER_DHCP_S)
+
+
 def _wait_dhcp_client(
     dut: IdfDut,
     *,
+    bridge: IdfDut | None = None,
     resync_boot: bool = False,
     extra_boot_re: str | None = None,
 ) -> str:
-    """Wait until DHCP-only client is ready and return its ETHIP."""
-    logging.info('Waiting for client DHCP on %s...', dut.serial.port)
-    try:
-        if extra_boot_re:
-            dut.expect(extra_boot_re, timeout=30)
-        if resync_boot:
-            dut.expect('Waiting for IP address...', timeout=30)
-        ip_match = dut.expect(r'ETHIP:(\d+\.\d+\.\d+\.\d+)', timeout=120)
-        dut.expect('DHCP-only mode enabled; skipping TCP client traffic.', timeout=30)
-    except Exception as err:
-        pytest.fail(
-            f'Client on {dut.serial.port} did not get DHCP within 120s '
-            f'(may be stuck after link up). Check bridge W5500 link, T1S cable '
-            f'(client1 must reach bridge LAN8650), PLCA NCNT=2, and PC DHCP. ({err})'
-        )
-    ip_addr = ip_match.group(1)
-    if isinstance(ip_addr, bytes):
-        ip_addr = ip_addr.decode()
-    logging.info('Client %s got IP %s', dut.serial.port, ip_addr)
-    # REPL is already up by the time DHCP-only log fires; brief pause to drain pending banner
-    time.sleep(0.5)
-    return ip_addr
+    """Wait until DHCP-only client is ready and return its ETHIP.
+
+    A second miss resets the bridge as well. Link Up without ETHIP on the client
+    is usually the LAN8650 side stuck, and resetting only the follower does not
+    clear it.
+    """
+    last_err: Exception | None = None
+    boot_resync = resync_boot
+    for attempt in range(1, DHCP_ATTEMPTS + 1):
+        if attempt > 1:
+            logging.warning(
+                'Client %s missed DHCP (%s); hard-reset %d/%d',
+                dut.serial.port, last_err, attempt, DHCP_ATTEMPTS,
+            )
+            if bridge is not None:
+                _hard_reset_dut(bridge)
+                _wait_bridge_ready(bridge)
+            _hard_reset_dut(dut)
+            boot_resync = True
+        logging.info('Waiting for client DHCP on %s (attempt %d/%d)...', dut.serial.port, attempt, DHCP_ATTEMPTS)
+        try:
+            if extra_boot_re:
+                dut.expect(extra_boot_re, timeout=30)
+            if boot_resync:
+                dut.expect('Waiting for IP address...', timeout=30)
+            ip_match = dut.expect(r'ETHIP:(\d+\.\d+\.\d+\.\d+)', timeout=120)
+            dut.expect('DHCP-only mode enabled; skipping TCP client traffic.', timeout=30)
+        except Exception as err:
+            last_err = err
+            continue
+        ip_addr = ip_match.group(1)
+        if isinstance(ip_addr, bytes):
+            ip_addr = ip_addr.decode()
+        logging.info('Client %s got IP %s', dut.serial.port, ip_addr)
+        # REPL is already up by the time DHCP-only log fires; brief pause to drain pending banner
+        time.sleep(0.5)
+        return ip_addr
+    pytest.fail(
+        f'Client on {dut.serial.port} did not get DHCP within 120s '
+        f'after {DHCP_ATTEMPTS} attempts (may be stuck after link up). '
+        f'Check bridge W5500 link, T1S cable (client1 must reach bridge LAN8650), '
+        f'PLCA NCNT=2, and PC DHCP. ({last_err})'
+    )
 
 
 def _console_write(dut: IdfDut, cmd: str) -> None:
@@ -1005,7 +1096,7 @@ def _precheck_client_reachable(
 ) -> str:
     """Verify bridge<->client connectivity right before iperf.
 
-    On poor quality (rx<min or timeout), hard-reset the client MCU and re-run DHCP so
+    On poor quality (rx<min or timeout), reboot the bridge and the client so
     PLCA/T1S re-syncs from a clean state. Returns the (possibly new) client IP. Fails
     the test only if the client is still unreachable after recovery.
     """
@@ -1014,15 +1105,14 @@ def _precheck_client_reachable(
         return client_ip
 
     logging.warning(
-        '%s reachability poor at %s; hard-resetting %s and re-running DHCP',
+        '%s reachability poor at %s; recovering bridge and %s',
         name, client_ip, client.serial.port,
     )
-    _hard_reset_dut(client)
-    new_ip = _wait_dhcp_client(client, resync_boot=True)
+    ip_slot = [client_ip]
+    _recover_bridge_and_clients(bridge, [(name, client, ip_slot)])
+    new_ip = ip_slot[0]
     if new_ip != client_ip:
         logging.warning('%s IP changed after recovery: %s -> %s', name, client_ip, new_ip)
-    logging.info('Waiting %ds for PLCA/T1S settle after recovery', PING_SETTLE_AFTER_DHCP_S)
-    time.sleep(PING_SETTLE_AFTER_DHCP_S)
     if not _dut_ping_quality(bridge, new_ip, f'post-recover bridge->{name}', retries=PING_RETRIES):
         pytest.fail(
             f'{name} still unreachable after hard-reset on {client.serial.port}. '

@@ -201,9 +201,26 @@ void app_main(void)
         ESP_ERROR_CHECK(esp_eth_start(eth_handles[i]));
     }
 
-    int transmission_cnt = 0;
     int client_fd = INVALID_SOCKET;
+    ESP_LOGI(TAG, "Waiting for IP address...");
+    if (xSemaphoreTake(got_ip_sem, portMAX_DELAY) != pdTRUE) {
+        ESP_LOGE(TAG, "Failed to get IP address");
+        goto err;
+    }
 
+#if !CONFIG_EXAMPLE_CLIENT_CONNECT_TO_SERVER
+    ESP_LOGI(TAG, "DHCP-only mode enabled; skipping TCP client traffic.");
+    start_diag_console();
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 5, 0)
+    while (1) {
+        vTaskDelay(portMAX_DELAY);
+    }
+#else
+    return;
+#endif
+#endif
+
+    int transmission_cnt = 0;
     char txbuffer[MAX_MSG_LENGTH] = {0};
     char rxbuffer[SOCKET_MAX_LENGTH] = {0};
     struct sockaddr_in serv_addr;
@@ -213,24 +230,8 @@ void app_main(void)
         goto err;
     }
     serv_addr.sin_port = htons(CONFIG_EXAMPLE_SERVER_PORT);
-
-    ESP_LOGI(TAG, "Waiting for IP address...");
-    if (xSemaphoreTake(got_ip_sem, portMAX_DELAY) != pdTRUE) {
-        ESP_LOGE(TAG, "Failed to get IP address");
-        goto err;
-    }
     ESP_LOGI(TAG, "PLCA follower ready, server is at %s:%d",
              CONFIG_EXAMPLE_SERVER_IP_ADDRESS, CONFIG_EXAMPLE_SERVER_PORT);
-
-#if !CONFIG_EXAMPLE_CLIENT_CONNECT_TO_SERVER
-    ESP_LOGI(TAG, "DHCP-only mode enabled; skipping TCP client traffic.");
-    start_diag_console();
-#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 5, 0)
-    while (1) {
-        vTaskDelay(portMAX_DELAY);
-    }
-#endif
-#endif
 
     while (1) {
         ESP_LOGI(TAG, "Trying to connect to server...");
