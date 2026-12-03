@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.0](https://github.com/espressif/esp-eth-drivers/compare/ksz8863@v0.2.11...ksz8863@v1.0.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **ksz8863:** Rename 'etries_num' to 'entries_num'
+
+### Bug Fixes
+
+* **ksz8863:** Correct KSZ8863_P3CR1_ADDR to 0x31 ([29c5878](https://github.com/espressif/esp-eth-drivers/commit/29c58782e931e5e2f8524914ac7e8c9a6521cdfa))
+* **ksz8863:** Rename 'etries_num' to 'entries_num' ([bc98515](https://github.com/espressif/esp-eth-drivers/commit/bc98515ae773edb5ad42884a0611d42c3a20e153))
+
 ## [0.2.11](https://github.com/espressif/esp-eth-drivers/compare/ksz8863@v0.2.10...ksz8863@v0.2.11) (2026-03-13)
 
 
