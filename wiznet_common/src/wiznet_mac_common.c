@@ -722,15 +722,19 @@ void emac_wiznet_task(void *arg)
     esp_err_t ret;
     while (1) {
         /* check if the task receives any notification */
-        if (emac->int_gpio_num >= 0) {                                    // if in interrupt mode
-            if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)) == 0 &&     // if no notification ...
-                    gpio_get_level(emac->int_gpio_num) != 0) {            // ...and no interrupt asserted
-                continue;                                                 // -> just continue to check again
+        if (emac->int_gpio_num >= 0) {                                        // if in interrupt mode
+            if ((status & ops->sir_recv) &&                                   // if RECV was just serviced ...
+                    gpio_get_level(emac->int_gpio_num) == 0) {                // ...and INT is still asserted, no new edge will come
+                ulTaskNotifyTake(pdTRUE, 0);                                  // -> drop any pending notification and service it now
+            } else if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)) == 0 &&  // if no notification ...
+                       gpio_get_level(emac->int_gpio_num) != 0) {             // ...and no interrupt asserted
+                continue;                                                     // -> just continue to check again
             }
         } else {
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         }
         /* read interrupt status */
+        status = 0;
         wiznet_read(emac, ops->reg_sock_ir, &status, sizeof(status));
         /* packet received */
         if (status & ops->sir_recv) {
