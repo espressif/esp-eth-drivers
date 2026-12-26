@@ -15,6 +15,7 @@
 #include "esp_cpu.h"
 #include "esp_idf_version.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
@@ -24,6 +25,8 @@
 #include "esp_rom_gpio.h"
 #endif
 #include "wiznet_mac_common.h"
+
+#define WIZNET_SOCK0_BUF_SIZE_KB (16)
 
 /* Forward declaration for cleanup helper */
 static void emac_wiznet_cleanup(emac_wiznet_t *emac);
@@ -50,6 +53,7 @@ struct emac_wiznet_s {
     bool packets_remain;            /*!< Flag indicating more packets in RX buffer */
     uint8_t *rx_buffer;             /*!< RX buffer for incoming frames */
     uint32_t tx_tmo;                /*!< TX timeout in microseconds (speed-dependent) */
+    SemaphoreHandle_t sock_lock;    /*!< Serialize SOCK0 open, transmit and close */
     bool sock_started;              /*!< SOCK0 was opened by emac_wiznet_start() */
     void *context;                  /*!< Chip-specific context data (size from ops->context_size) */
 };
@@ -138,6 +142,7 @@ err:
     return ret;
 }
 
+static esp_err_t wiznet_get_tx_free_size(emac_wiznet_t *emac, uint16_t *size);
 static esp_err_t wiznet_reset_rx_buffer(emac_wiznet_t *emac);
 
 esp_err_t emac_wiznet_start(esp_eth_mac_t *mac)
@@ -145,6 +150,7 @@ esp_err_t emac_wiznet_start(esp_eth_mac_t *mac)
     esp_err_t ret = ESP_OK;
     emac_wiznet_t *emac = __containerof(mac, emac_wiznet_t, parent);
     const wiznet_chip_ops_t *ops = emac->ops;
+    ESP_RETURN_ON_FALSE(xSemaphoreTake(emac->sock_lock, portMAX_DELAY) == pdTRUE, ESP_ERR_TIMEOUT, emac->tag, "take socket lock failed");
     /* open SOCK0 */
     ESP_GOTO_ON_ERROR(wiznet_send_command(emac, ops->cmd_open, WIZNET_SOCK_CMD_GUARD_MS),
                       err, emac->tag, "issue OPEN command failed");
@@ -153,6 +159,7 @@ esp_err_t emac_wiznet_start(esp_eth_mac_t *mac)
     uint8_t simr = ops->simr_sock0;
     ESP_GOTO_ON_ERROR(wiznet_write(emac, ops->reg_simr, &simr, sizeof(simr)), err, emac->tag, "write SIMR failed");
 err:
+    xSemaphoreGive(emac->sock_lock);
     return ret;
 }
 
@@ -163,18 +170,26 @@ esp_err_t emac_wiznet_stop(esp_eth_mac_t *mac)
     const wiznet_chip_ops_t *ops = emac->ops;
     uint8_t status = 0;
 
+    ESP_RETURN_ON_FALSE(xSemaphoreTake(emac->sock_lock, portMAX_DELAY) == pdTRUE, ESP_ERR_TIMEOUT, emac->tag, "take socket lock failed");
     if (!emac->sock_started) {
-        return ESP_OK;
+        goto err;
     }
 
-    /* Let any in-flight TX finish so CLOSE does not race with SEND. */
+    /* Let any in-flight TX finish before CLOSE. A successful transmit clears
+     * SENDOK, so also check for an empty TX buffer. Read Sn_IR last to catch
+     * a SENDOK that arrives while reading Sn_TX_FSR. */
     for (int i = 0; i < 100; i++) {
+        uint16_t free_size;
+        ESP_GOTO_ON_ERROR(wiznet_get_tx_free_size(emac, &free_size), err, emac->tag, "get free size failed");
         ESP_GOTO_ON_ERROR(wiznet_read(emac, ops->reg_sock_ir, &status, sizeof(status)),
                           err, emac->tag, "read SOCK IR failed");
         if (status & ops->sir_send) {
             uint8_t clr = ops->sir_send;
             ESP_GOTO_ON_ERROR(wiznet_write(emac, ops->reg_sock_irclr, &clr, sizeof(clr)),
                               err, emac->tag, "clear SEND IR failed");
+            break;
+        }
+        if (free_size == WIZNET_SOCK0_BUF_SIZE_KB * 1024) {
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -193,6 +208,7 @@ esp_err_t emac_wiznet_stop(esp_eth_mac_t *mac)
                       err, emac->tag, "issue CLOSE command failed");
 err:
     emac->sock_started = false;
+    xSemaphoreGive(emac->sock_lock);
     return ret;
 }
 
@@ -514,6 +530,9 @@ esp_err_t emac_wiznet_transmit(esp_eth_mac_t *mac, uint8_t *buf, uint32_t length
     const wiznet_chip_ops_t *ops = emac->ops;
     uint16_t offset = 0;
 
+    /* Sn_TX_FSR can still show an empty buffer until we update Sn_TX_WR. */
+    ESP_RETURN_ON_FALSE(xSemaphoreTake(emac->sock_lock, portMAX_DELAY) == pdTRUE, ESP_ERR_TIMEOUT, emac->tag, "take socket lock failed");
+    ESP_GOTO_ON_FALSE(emac->sock_started, ESP_ERR_INVALID_STATE, err, emac->tag, "SOCK0 not started");
     ESP_GOTO_ON_FALSE(length <= ETH_MAX_PACKET_SIZE, ESP_ERR_INVALID_ARG, err,
                       emac->tag, "frame size is too big (actual %" PRIu32 ", maximum %u)", length, ETH_MAX_PACKET_SIZE);
     // check if there's free memory to store this packet
@@ -544,14 +563,16 @@ esp_err_t emac_wiznet_transmit(esp_eth_mac_t *mac, uint8_t *buf, uint32_t length
             break;
         }
         if (!wiznet_is_link_up(emac)) {
-            return ESP_FAIL;
+            ret = ESP_FAIL;
+            goto err;
         }
         if (esp_timer_get_time() - start > emac->tx_tmo) {
             ESP_GOTO_ON_ERROR(wiznet_read(emac, ops->reg_sock_ir, &status, sizeof(status)), err, emac->tag, "read SOCK0 IR failed");
             if (status & ops->sir_send) {
                 break;
             }
-            return ESP_FAIL;
+            ret = ESP_FAIL;
+            goto err;
         }
     }
     // clear the event bit
@@ -559,6 +580,7 @@ esp_err_t emac_wiznet_transmit(esp_eth_mac_t *mac, uint8_t *buf, uint32_t length
     ESP_GOTO_ON_ERROR(wiznet_write(emac, ops->reg_sock_irclr, &status, sizeof(status)), err, emac->tag, "write SOCK0 IRCLR failed");
 
 err:
+    xSemaphoreGive(emac->sock_lock);
     return ret;
 }
 
@@ -797,7 +819,7 @@ esp_err_t wiznet_setup_default(emac_wiznet_t *emac)
 {
     esp_err_t ret = ESP_OK;
     const wiznet_chip_ops_t *ops = emac->ops;
-    uint8_t reg_value = 16;
+    uint8_t reg_value = WIZNET_SOCK0_BUF_SIZE_KB;
 
     /* Only SOCK0 can be used as MAC RAW mode, so we give the whole buffer
      * (16KB TX and 16KB RX) to SOCK0, which doesn't have any effect for TX though.
@@ -859,6 +881,10 @@ static void emac_wiznet_cleanup(emac_wiznet_t *emac)
     if (emac->rx_task_hdl) {
         vTaskDelete(emac->rx_task_hdl);
         emac->rx_task_hdl = NULL;
+    }
+    if (emac->sock_lock) {
+        vSemaphoreDelete(emac->sock_lock);
+        emac->sock_lock = NULL;
     }
     if (emac->spi.ctx) {
         emac->spi.deinit(emac->spi.ctx);
@@ -961,6 +987,12 @@ emac_wiznet_t *emac_wiznet_new(const eth_wiznet_config_t *wiznet_config,
         emac->parent.set_all_multicast = ops->set_all_multicast;
     }
 #endif
+
+    emac->sock_lock = xSemaphoreCreateMutex();
+    if (!emac->sock_lock) {
+        ESP_LOGE(tag, "create socket lock failed");
+        goto err;
+    }
 
     /* setup SPI driver */
     if (wiznet_config->custom_spi_driver.init != NULL && wiznet_config->custom_spi_driver.deinit != NULL
