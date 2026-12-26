@@ -25,6 +25,8 @@
 #endif
 #include "wiznet_mac_common.h"
 
+#define WIZNET_SOCK0_BUF_SIZE_KB (16)
+
 /* Forward declaration for cleanup helper */
 static void emac_wiznet_cleanup(emac_wiznet_t *emac);
 
@@ -138,6 +140,7 @@ err:
     return ret;
 }
 
+static esp_err_t wiznet_get_tx_free_size(emac_wiznet_t *emac, uint16_t *size);
 static esp_err_t wiznet_reset_rx_buffer(emac_wiznet_t *emac);
 
 esp_err_t emac_wiznet_start(esp_eth_mac_t *mac)
@@ -167,14 +170,21 @@ esp_err_t emac_wiznet_stop(esp_eth_mac_t *mac)
         return ESP_OK;
     }
 
-    /* Let any in-flight TX finish so CLOSE does not race with SEND. */
+    /* Let any in-flight TX finish before CLOSE. A successful transmit clears
+     * SENDOK, so also check for an empty TX buffer. Read Sn_IR last to catch
+     * a SENDOK that arrives while reading Sn_TX_FSR. */
     for (int i = 0; i < 100; i++) {
+        uint16_t free_size;
+        ESP_GOTO_ON_ERROR(wiznet_get_tx_free_size(emac, &free_size), err, emac->tag, "get free size failed");
         ESP_GOTO_ON_ERROR(wiznet_read(emac, ops->reg_sock_ir, &status, sizeof(status)),
                           err, emac->tag, "read SOCK IR failed");
         if (status & ops->sir_send) {
             uint8_t clr = ops->sir_send;
             ESP_GOTO_ON_ERROR(wiznet_write(emac, ops->reg_sock_irclr, &clr, sizeof(clr)),
                               err, emac->tag, "clear SEND IR failed");
+            break;
+        }
+        if (free_size == WIZNET_SOCK0_BUF_SIZE_KB * 1024) {
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -797,7 +807,7 @@ esp_err_t wiznet_setup_default(emac_wiznet_t *emac)
 {
     esp_err_t ret = ESP_OK;
     const wiznet_chip_ops_t *ops = emac->ops;
-    uint8_t reg_value = 16;
+    uint8_t reg_value = WIZNET_SOCK0_BUF_SIZE_KB;
 
     /* Only SOCK0 can be used as MAC RAW mode, so we give the whole buffer
      * (16KB TX and 16KB RX) to SOCK0, which doesn't have any effect for TX though.
