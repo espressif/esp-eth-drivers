@@ -141,12 +141,21 @@ err:
     return ret;
 }
 
+static esp_err_t ch390_reset(esp_eth_phy_t *phy)
+{
+    phy_802_3_t *phy_802_3 = esp_eth_phy_into_phy_802_3(phy);
+    __containerof(phy_802_3, phy_ch390_t, phy_802_3)->polarity_pending = false;
+    return esp_eth_phy_802_3_reset(phy_802_3);
+}
+
 static esp_err_t ch390_autonego_ctrl(esp_eth_phy_t *phy, eth_phy_autoneg_cmd_t cmd, bool *autonego_en_stat)
 {
     esp_err_t ret = ESP_OK;
     phy_802_3_t *phy_802_3 = esp_eth_phy_into_phy_802_3(phy);
     esp_eth_mediator_t *eth = phy_802_3->eth;
-    if (cmd == ESP_ETH_PHY_AUTONEGO_EN) {
+    if (cmd == ESP_ETH_PHY_AUTONEGO_RESTART) {
+        __containerof(phy_802_3, phy_ch390_t, phy_802_3)->polarity_pending = false;
+    } else if (cmd == ESP_ETH_PHY_AUTONEGO_EN) {
         bmcr_reg_t bmcr;
         ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, phy_802_3->addr, ETH_PHY_BMCR_REG_ADDR, &(bmcr.val)), err, TAG, "read BMCR failed");
         ESP_GOTO_ON_FALSE(bmcr.en_loopback == 0, ESP_ERR_INVALID_STATE, err, TAG, "Auto-negotiation can't be enabled while in loopback operation");
@@ -207,6 +216,7 @@ esp_eth_phy_t *esp_eth_phy_new_ch390(const eth_phy_config_t *config)
 
     // override functions which need to be customized for sake of ch390
     ch390->phy_802_3.parent.init = ch390_init;
+    ch390->phy_802_3.parent.reset = ch390_reset;
     ch390->phy_802_3.parent.get_link = ch390_get_link;
     ch390->phy_802_3.parent.autonego_ctrl = ch390_autonego_ctrl;
     ch390->phy_802_3.parent.loopback = ch390_loopback;
