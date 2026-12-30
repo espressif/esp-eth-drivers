@@ -27,8 +27,15 @@
 // CH390DS1 v1.8, Table 9-7-2, Note 3 recommends 4 ms before host access after RSTB reset.
 #define CH390_POST_RESET_DELAY_MS             4
 
+#define CH390_PHY_PAGE_SELECT_REG             0x1F
+#define CH390_PHY_POLARITY_STATUS_REG         0x10
+#define CH390_PHY_POLARITY_STATUS             (1U << 12)
+#define CH390_PHY_POLARITY_CTRL_REG           0x1B
+#define CH390_PHY_POLARITY_TRIGGER            (1U << 15)
+
 typedef struct {
     phy_802_3_t phy_802_3;
+    bool polarity_pending;
 } phy_ch390_t;
 
 static const char *TAG = "ch390.phy";
@@ -81,15 +88,64 @@ err:
     return ret;
 }
 
+// Follow phy_check_pn() in WCH CH390EVT, EVT/EXAM/LwIP_Example/main.c.
+// Sample once per link check without blocking the Ethernet task.
+static esp_err_t ch390_check_polarity(phy_ch390_t *ch390)
+{
+    esp_eth_mediator_t *eth = ch390->phy_802_3.eth;
+    uint32_t addr = ch390->phy_802_3.addr;
+    bmcr_reg_t bmcr;
+    uint32_t status;
+    uint32_t ctrl;
+
+    ESP_RETURN_ON_ERROR(eth->phy_reg_write(eth, addr, CH390_PHY_PAGE_SELECT_REG, 0), TAG, "select page 0 failed");
+    ESP_RETURN_ON_ERROR(eth->phy_reg_read(eth, addr, ETH_PHY_BMCR_REG_ADDR, &bmcr.val), TAG, "read BMCR failed");
+    if (bmcr.power_down || bmcr.en_loopback || (!bmcr.en_auto_nego && bmcr.speed_select)) {
+        ch390->polarity_pending = false;
+        return ESP_OK;
+    }
+
+    ESP_RETURN_ON_ERROR(eth->phy_reg_read(eth, addr, CH390_PHY_POLARITY_STATUS_REG, &status), TAG, "read polarity status failed");
+    // Require two consecutive indications before attempting recovery.
+    if (!(status & CH390_PHY_POLARITY_STATUS) || !ch390->polarity_pending) {
+        ch390->polarity_pending = (status & CH390_PHY_POLARITY_STATUS) != 0;
+        return ESP_OK;
+    }
+    ch390->polarity_pending = false;
+
+    if (bmcr.en_auto_nego) {
+        aner_reg_t aner;
+        ESP_RETURN_ON_ERROR(eth->phy_reg_read(eth, addr, ETH_PHY_ANER_REG_ADDR, &aner.val), TAG, "read ANER failed");
+        if (aner.link_partner_auto_nego_able) {
+            return ESP_OK;
+        }
+    }
+    ESP_RETURN_ON_ERROR(eth->phy_reg_read(eth, addr, CH390_PHY_POLARITY_CTRL_REG, &ctrl), TAG, "read polarity control failed");
+    return eth->phy_reg_write(eth, addr, CH390_PHY_POLARITY_CTRL_REG, ctrl | CH390_PHY_POLARITY_TRIGGER);
+}
+
 static esp_err_t ch390_get_link(esp_eth_phy_t *phy)
 {
     esp_err_t ret = ESP_OK;
     phy_ch390_t *ch390 = __containerof(esp_eth_phy_into_phy_802_3(phy), phy_ch390_t, phy_802_3);
     /* Update information about link, speed, duplex */
     ESP_GOTO_ON_ERROR(ch390_update_link_duplex_speed(ch390), err, TAG, "update link duplex speed failed");
+    if (ch390->phy_802_3.link_status == ETH_LINK_DOWN) {
+        ESP_GOTO_ON_ERROR(ch390_check_polarity(ch390), err, TAG, "check polarity failed");
+    } else {
+        ch390->polarity_pending = false;
+    }
     return ESP_OK;
 err:
+    ch390->polarity_pending = false;
     return ret;
+}
+
+static esp_err_t ch390_reset(esp_eth_phy_t *phy)
+{
+    phy_802_3_t *phy_802_3 = esp_eth_phy_into_phy_802_3(phy);
+    __containerof(phy_802_3, phy_ch390_t, phy_802_3)->polarity_pending = false;
+    return esp_eth_phy_802_3_reset(phy_802_3);
 }
 
 static esp_err_t ch390_autonego_ctrl(esp_eth_phy_t *phy, eth_phy_autoneg_cmd_t cmd, bool *autonego_en_stat)
@@ -97,7 +153,9 @@ static esp_err_t ch390_autonego_ctrl(esp_eth_phy_t *phy, eth_phy_autoneg_cmd_t c
     esp_err_t ret = ESP_OK;
     phy_802_3_t *phy_802_3 = esp_eth_phy_into_phy_802_3(phy);
     esp_eth_mediator_t *eth = phy_802_3->eth;
-    if (cmd == ESP_ETH_PHY_AUTONEGO_EN) {
+    if (cmd == ESP_ETH_PHY_AUTONEGO_RESTART) {
+        __containerof(phy_802_3, phy_ch390_t, phy_802_3)->polarity_pending = false;
+    } else if (cmd == ESP_ETH_PHY_AUTONEGO_EN) {
         bmcr_reg_t bmcr;
         ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, phy_802_3->addr, ETH_PHY_BMCR_REG_ADDR, &(bmcr.val)), err, TAG, "read BMCR failed");
         ESP_GOTO_ON_FALSE(bmcr.en_loopback == 0, ESP_ERR_INVALID_STATE, err, TAG, "Auto-negotiation can't be enabled while in loopback operation");
@@ -124,6 +182,7 @@ static esp_err_t ch390_init(esp_eth_phy_t *phy)
     esp_err_t ret = ESP_OK;
     phy_802_3_t *phy_802_3 = esp_eth_phy_into_phy_802_3(phy);
 
+    __containerof(phy_802_3, phy_ch390_t, phy_802_3)->polarity_pending = false;
     /* Basic PHY init */
     ESP_GOTO_ON_ERROR(esp_eth_phy_802_3_basic_phy_init(phy_802_3), err, TAG, "failed to init PHY");
 
@@ -157,6 +216,7 @@ esp_eth_phy_t *esp_eth_phy_new_ch390(const eth_phy_config_t *config)
 
     // override functions which need to be customized for sake of ch390
     ch390->phy_802_3.parent.init = ch390_init;
+    ch390->phy_802_3.parent.reset = ch390_reset;
     ch390->phy_802_3.parent.get_link = ch390_get_link;
     ch390->phy_802_3.parent.autonego_ctrl = ch390_autonego_ctrl;
     ch390->phy_802_3.parent.loopback = ch390_loopback;
